@@ -6,14 +6,17 @@
 <style>
   html, body { margin: 0; height: 100%; background: #0f0f0f; color: #fff; font-family: Roboto, Arial, sans-serif; }
   #main { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; }
-  h1 { font-size: 72px; margin: 0; }
+  #logo { width: 280px; height: 280px; }
+  #loader { width: 72px; height: 72px; margin-top: 56px; box-sizing: border-box; border: 7px solid #333; border-top-color: #fff; border-radius: 50%; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
   #status { font-size: 32px; color: #bbb; margin-top: 28px; text-align: center; max-width: 1600px; white-space: pre-line; }
 </style>
 </head>
 <body>
 <div id="main">
-  <h1>TizenTube</h1>
-  <div id="status">Starting…</div>
+  <img id="logo" src="icon.png" alt="TizenTube">
+  <div id="loader"></div>
+  <div id="status"></div>
 </div>
 <script src="$WEBAPIS/webapis/webapis.js"></script>
 <script>
@@ -62,7 +65,11 @@ var launchLog = [];
 var svc = null;   // the wrt:service Service object, kept for the life of the page
 var closeTimer = null;
 
-function status(t) { statusEl.textContent = t; }
+// Only errors are written on screen: they replace the loader.
+function status(t) {
+  statusEl.textContent = t;
+  document.getElementById("loader").style.display = t ? "none" : "";
+}
 function note(t) { launchLog.push(t); }
 
 function withTimeout(p, ms) {
@@ -99,6 +106,7 @@ function addHost(ip) {
 }
 function findOwnIp() {
   try { addHost(webapis.network.getIp()); } catch (e) { note("webapis: " + (e && e.message || e)); }
+  if (HOSTS.length > 1) return Promise.resolve();   // found: no need for the slower lookup below
   return Promise.all(["WIFI_NETWORK", "ETHERNET_NETWORK"].map(function (prop) {
     return withTimeout(new Promise(function (resolve) {
       try { tizen.systeminfo.getPropertyValue(prop, function (v) { addHost(v && v.ipAddress); resolve(); }, resolve); }
@@ -181,25 +189,6 @@ function closeBigApps() {
   });
 }
 
-// Hides this page until it is really in the background: a player started while this page is still on
-// screen gets closed by the TV about 2 s later (reported on Tizen 10).
-function hideSelf() {
-  return new Promise(function (resolve) {
-    var app = tizen.application.getCurrentApplication(), t0 = Date.now(), lastAsk = 0, hiddenAt = 0;
-    (function tick() {
-      var now = Date.now();
-      if (document.hidden) {
-        if (!hiddenAt) hiddenAt = now;
-        if (now - hiddenAt >= 2500) return resolve();
-      } else {
-        hiddenAt = 0;
-        if (now - t0 >= 8000) return resolve();
-        if (now - lastAsk >= 700) { lastAsk = now; try { app.hide(); } catch (e) { return resolve(); } }
-      }
-      setTimeout(tick, 100);
-    })();
-  });
-}
 function showError(text) {
   status(text);
   if (!document.hidden) return;
@@ -221,10 +210,9 @@ function openPlayer(host) {
 
 // Opens TizenTube, then closes this page (see the notes at the top). The proxy service stays.
 function openTizenTube(host) {
-  status("Proxy ready (" + host + ":8101). Opening TizenTube…");
-  hideSelf().then(function () { return openPlayer(host); }).then(function () {
+  // This page stays on screen until the player covers it, so the TV's home screen never shows in between.
+  openPlayer(host).then(function () {
     busy = false;
-    status("TizenTube is open.");
     closeTimer = setTimeout(function () { tizen.application.getCurrentApplication().exit(); }, 5000);
   }, function (e) {
     busy = false;
@@ -242,7 +230,6 @@ function waitForProxy(startedAt, lastAsk) {
         "\nPress Back, then open TizenTube again.");
     }
     if (now - lastAsk >= RETRY_START_MS) { lastAsk = now; askForService().catch(function () {}); }
-    status("Waiting for the TizenTube service… " + Math.round(elapsed / 1000) + " s");
     setTimeout(function () { waitForProxy(startedAt, lastAsk); }, 700);
   });
 }
@@ -252,12 +239,11 @@ function start() {
   if (busy) return;
   busy = true;
   launchLog = [];
-  status("Starting TizenTube…");
+  status("");
   withTimeout(closeBigApps(), CLOSE_TIMEOUT_MS).catch(function () { note("closing other apps: no answer, skipped"); })
-    .then(function () { status("Looking for the TV's address…"); return findOwnIp(); })
+    .then(findOwnIp)
     .then(proxyHost).then(function (h) {
     if (h) return openTizenTube(h);
-    status("Starting the TizenTube service…");
     startService().then(function () { waitForProxy(Date.now(), Date.now()); });
   });
 }
