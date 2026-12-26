@@ -31,7 +31,12 @@ async function build() {
     const outDir = path.join(__dirname, 'dist');
     if (!fs.existsSync(outDir)) fs.mkdirSync(outDir);
 
-    fs.writeFileSync(path.join(outDir, 'index.js'), runtimeCompatBanner + fixedCode);
+    // The proxy serves this repository's own userscript, so it does not depend on jsDelivr or on what
+    // is published on npm. Embedded because __dirname is not reliable in the Tizen 10 service runtime.
+    const userScript = fs.readFileSync(path.join(__dirname, '../../dist/userScript.js'), 'utf8');
+    const embedded = 'global.__tizenTubeUserScript = ' + JSON.stringify(userScript) + ';\n';
+
+    fs.writeFileSync(path.join(outDir, 'index.js'), runtimeCompatBanner + embedded + fixedCode);
 
     fs.rmSync(path.join(__dirname, 'transpiled'), { recursive: true, force: true });
 }

@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>TizenTube Starter</title>
+<title>TizenTube</title>
 <style>
   html, body { margin: 0; height: 100%; background: #0f0f0f; color: #fff; font-family: Roboto, Arial, sans-serif; }
   #main { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; }
@@ -15,10 +15,12 @@
   <h1>TizenTube</h1>
   <div id="status">Starting…</div>
 </div>
+<script src="$WEBAPIS/webapis/webapis.js"></script>
 <script>
-// TizenTube Starter: starts the TizenTube proxy service, waits for it, then opens TizenTube Cobalt.
+// TizenTube for Tizen 10: starts the TizenTube proxy service, waits for it, then opens Samsung's native
+// YouTube player (Cobalt) through that proxy. This is the whole app: no second package is needed.
 //
-// TizenTube Cobalt opens Samsung's native YouTube (Cobalt) app directly, so no page of its own
+// The regular TizenTube Cobalt package opens the player directly, so no page of its own
 // ever runs, and it relies on its service starting at boot. Tizen 9/10 (2025/2026 TVs) ignore
 // on-boot services, and launchAppControl reports success for a web service without starting it;
 // those TVs start web services through the Service class of the wrt:service module instead.
@@ -39,11 +41,14 @@
 //   starter is a new page that starts it if needed. So the starter closes itself after opening TizenTube.
 "use strict";
 var SERVICE = tizen.application.getCurrentApplication().appInfo.packageId + ".ProxyService";
-var APP = "xvvl3S1TT1.TizenTubeStandalone";
-// 127.0.0.1 first: the proxy runs on this TV and listens on all addresses, so the loopback answers
-// without a DNS lookup. 127.0.0.2 (default build) and tizentube (TizenTubeProxyAddress build) follow.
-var HOSTS = ["127.0.0.1", "127.0.0.2", "tizentube"];
-var TIMEOUT_MS = 30000;
+// The TV's own address is put first at run time (findOwnIp): the player cannot reach the loopback of
+// another app on Tizen 10, so the address found here is also the one given to the player.
+var PLAYER = "com.samsung.tv.cobalt-app-test";   // a Cobalt slot of its own, never Samsung's YouTube (PR #770)
+var PLAYER_FLAGS = "--base_url=https://www.youtube.com/tv --content=/home/owner/share/tizentube-content --dial_name=TizenTube --use_eden";
+var HOSTS = ["127.0.0.1"];
+var TIMEOUT_MS = 60000;
+var KILL_TIMEOUT_MS = 3000, CLOSE_TIMEOUT_MS = 5000;
+var errorShown = false;
 var RETRY_START_MS = 5000;
 // Apps closed before TizenTube opens (only while they are not on screen, which is always the case here).
 // Add the ids of other big apps you leave open.
@@ -88,6 +93,20 @@ function wrtReady() {
   });
 }
 
+// Adds the TV's own LAN address to HOSTS: the loopback does not always answer on Tizen 9/10.
+function addHost(ip) {
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(ip || "") && ip !== "0.0.0.0" && HOSTS.indexOf(ip) < 0) { HOSTS.unshift(ip); note("TV IP: " + ip); }
+}
+function findOwnIp() {
+  try { addHost(webapis.network.getIp()); } catch (e) { note("webapis: " + (e && e.message || e)); }
+  return Promise.all(["WIFI_NETWORK", "ETHERNET_NETWORK"].map(function (prop) {
+    return withTimeout(new Promise(function (resolve) {
+      try { tizen.systeminfo.getPropertyValue(prop, function (v) { addHost(v && v.ipAddress); resolve(); }, resolve); }
+      catch (e) { resolve(); }
+    }), 1500).catch(function () {});
+  }));
+}
+
 function startViaAppControl(id) {
   return new Promise(function (resolve, reject) {
     try {
@@ -110,7 +129,7 @@ function askForService() {
 
 function startService() {
   return wrtReady().then(function () {
-    if (launchLog.length === 0) note(window.__wrtInfo || "wrt:service: no answer within 3 s");
+    note(window.__wrtInfo || "wrt:service: no answer within 3 s");
     askForService().then(function () { note("service start: OK"); },
                          function (e) { note("service start: " + (e && e.message || e) + " (waiting for the proxy anyway)"); });
   });
@@ -135,8 +154,10 @@ function closeViaApi(appId) {
 function closeContext(c) {
   if (!NATIVE.test(c.appId)) return closeViaApi(c.appId);
   return new Promise(function (resolve) {
-    try { tizen.application.kill(c.id, function () { resolve(true); }, function () { resolve(false); }); }
-    catch (e) { resolve(false); }
+    var timer = setTimeout(function () { resolve(false); }, KILL_TIMEOUT_MS);
+    var done = function (ok) { clearTimeout(timer); resolve(ok); };
+    try { tizen.application.kill(c.id, function () { done(true); }, function () { done(false); }); }
+    catch (e) { done(false); }
   });
 }
 function closeContexts(ids) {
@@ -160,17 +181,54 @@ function closeBigApps() {
   });
 }
 
+// Hides this page until it is really in the background: a player started while this page is still on
+// screen gets closed by the TV about 2 s later (reported on Tizen 10).
+function hideSelf() {
+  return new Promise(function (resolve) {
+    var app = tizen.application.getCurrentApplication(), t0 = Date.now(), lastAsk = 0, hiddenAt = 0;
+    (function tick() {
+      var now = Date.now();
+      if (document.hidden) {
+        if (!hiddenAt) hiddenAt = now;
+        if (now - hiddenAt >= 2500) return resolve();
+      } else {
+        hiddenAt = 0;
+        if (now - t0 >= 8000) return resolve();
+        if (now - lastAsk >= 700) { lastAsk = now; try { app.hide(); } catch (e) { return resolve(); } }
+      }
+      setTimeout(tick, 100);
+    })();
+  });
+}
+function showError(text) {
+  status(text);
+  if (!document.hidden) return;
+  errorShown = true;
+  try { tizen.application.launch(tizen.application.getCurrentApplication().appInfo.id); } catch (e) { errorShown = false; }
+}
+
+// Opens Samsung's Cobalt player directly, with the proxy at the TV's current address. No address is baked
+// into a package, so a new DHCP lease does not break anything. Taken from RAJ, PR #790.
+function openPlayer(host) {
+  return new Promise(function (resolve, reject) {
+    var flags = " " + PLAYER_FLAGS + " --proxy=http://" + host + ":8101";
+    tizen.application.launchAppControl(
+      new tizen.ApplicationControl("http://tizen.org/appcontrol/operation/default", null, null, null,
+        [new tizen.ApplicationControlData("USERDATA", [flags])], "SINGLE"),
+      PLAYER, resolve, reject);
+  });
+}
+
 // Opens TizenTube, then closes this page (see the notes at the top). The proxy service stays.
 function openTizenTube(host) {
   status("Proxy ready (" + host + ":8101). Opening TizenTube…");
-  tizen.application.launch(APP, function () {
+  hideSelf().then(function () { return openPlayer(host); }).then(function () {
     busy = false;
     status("TizenTube is open.");
-    // Runs while hidden (background-support): a page the TV suspended would only close when shown again.
     closeTimer = setTimeout(function () { tizen.application.getCurrentApplication().exit(); }, 5000);
   }, function (e) {
     busy = false;
-    status("Could not open TizenTube: " + e.message + "\nPress OK to retry.");
+    showError("Could not open TizenTube: " + (e.name || "") + " " + e.message + "\n" + launchLog.join("\n") + "\nPress OK to retry.");
   });
 }
 
@@ -180,8 +238,8 @@ function waitForProxy(startedAt, lastAsk) {
     var now = Date.now(), elapsed = now - startedAt;
     if (elapsed > TIMEOUT_MS) {
       busy = false;
-      return status("TizenTube's service did not answer on port 8101 after 30 s.\n" + launchLog.join("\n") +
-        "\nPress Back, then open TizenTube Starter again.");
+      return status("TizenTube's service did not answer on port 8101 after 60 s.\n" + launchLog.join("\n") +
+        "\nPress Back, then open TizenTube again.");
     }
     if (now - lastAsk >= RETRY_START_MS) { lastAsk = now; askForService().catch(function () {}); }
     status("Waiting for the TizenTube service… " + Math.round(elapsed / 1000) + " s");
@@ -195,7 +253,9 @@ function start() {
   busy = true;
   launchLog = [];
   status("Starting TizenTube…");
-  closeBigApps().then(proxyHost).then(function (h) {
+  withTimeout(closeBigApps(), CLOSE_TIMEOUT_MS).catch(function () { note("closing other apps: no answer, skipped"); })
+    .then(function () { status("Looking for the TV's address…"); return findOwnIp(); })
+    .then(proxyHost).then(function (h) {
     if (h) return openTizenTube(h);
     status("Starting the TizenTube service…");
     startService().then(function () { waitForProxy(Date.now(), Date.now()); });
@@ -208,7 +268,9 @@ document.addEventListener("keydown", function (e) {
   else if (e.keyCode === 10009) tizen.application.getCurrentApplication().exit(); // Back
 });
 document.addEventListener("visibilitychange", function () {
-  if (!document.hidden) start();
+  if (document.hidden) return;
+  if (errorShown) { errorShown = false; return; }
+  start();
 });
 
 start();

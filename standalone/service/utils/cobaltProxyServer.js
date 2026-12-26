@@ -10,6 +10,14 @@ const forge = require('node-forge');
 const url = require('url');
 
 const proxyPort = 8101;
+const userScriptPath = '/__tizentube/userScript.js';
+
+// Last events, readable from the LAN at http://<TV IP>:8101/__tizentube/log: a retail TV has no other log.
+const events = [];
+function log(message) {
+    events.push(new Date().toISOString() + ' ' + message);
+    if (events.length > 300) events.shift();
+}
 
 function startServer() {
     const caCertificate = forge.pki.certificateFromPem(
@@ -95,6 +103,17 @@ function startServer() {
         tlsServer.on('secureConnection', clientTlsSocket => {
             const httpServer = http.createServer(
                 (request, response) => {
+                    if (request.url.startsWith(userScriptPath)) {
+                        log('userscript served');
+                        response.writeHead(200, {
+                            'Content-Type': 'application/javascript; charset=utf-8',
+                            'Cache-Control': 'no-store'
+                        });
+                        return response.end(global.__tizenTubeUserScript);
+                    }
+
+                    log(request.method + ' ' + request.url.split('?')[0]);
+
                     const isTvPath =
                         request.url === '/tv' ||
                         request.url.startsWith('/tv?');
@@ -155,7 +174,12 @@ function startServer() {
                                 ''
                             );
 
-                            body = body.replace('</body>', `<script src="https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?ver=${Date.now()}"></script></body>`);
+                            // Before the first script in <body>, which loads YouTube's code: the ad blocker has to
+                            // be in place before YouTube parses its first response.
+                            const tag = `<script src="${userScriptPath}?ver=${Date.now()}"></script>`;
+                            const injected = body.replace(/<body[^>]*>[\s\S]*?(?=<script)/, match => match + tag);
+                            log(injected === body ? 'userscript NOT injected' : 'userscript injected');
+                            body = injected;
 
                             headers['content-length'] = Buffer.byteLength(body, 'utf8');
                             headers['connection'] = 'close';
@@ -171,6 +195,7 @@ function startServer() {
                     });
 
                     targetRequest.on('error', error => {
+                        log('error ' + request.url.split('?')[0] + ' ' + error.message);
                         response.destroy();
                     });
 
@@ -181,7 +206,8 @@ function startServer() {
             httpServer.emit('connection', clientTlsSocket);
         });
 
-        tlsServer.on('tlsClientError', () => {
+        tlsServer.on('tlsClientError', error => {
+            log('TLS error from the player: ' + error.message);
             clientSocket.destroy();
         });
 
@@ -197,6 +223,11 @@ function startServer() {
         if (request.url === '/__tizentube/ping') {
             response.writeHead(200, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
             return response.end('ok');
+        }
+
+        if (request.url === '/__tizentube/log') {
+            response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+            return response.end(events.join('\n') + '\n');
         }
 
         const targetUrl = url.parse(request.url);
@@ -225,7 +256,8 @@ function startServer() {
         const hostname = reqUrl[0];
         const port = reqUrl[1] || 443;
 
-        if (hostname !== 'youtube.com' && !hostname.endsWith('.youtube.com')) {
+        // Other subdomains are only tunnelled: the certificates made above are not valid for them (PR #760).
+        if (hostname !== 'youtube.com' && hostname !== 'www.youtube.com') {
             return tunnel(
                 hostname,
                 Number(port),
@@ -242,7 +274,7 @@ function startServer() {
         );
     });
 
-    proxyServer.listen(proxyPort, '0.0.0.0');
+    proxyServer.listen(proxyPort, '0.0.0.0', () => log('proxy listening, node ' + process.version));
 }
 
 module.exports = startServer;
